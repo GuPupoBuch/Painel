@@ -7,6 +7,9 @@ const limits = [];
 const reduced = {};
 let band = { buyLmt: "200000", sellLmt: "1000", enabled: true };
 let failBatchMsg = null;
+// alavancagem (margem cruzada) por conta; set-leverage muda, leverage-info lê
+const levers = {};
+const leverOf = (name) => levers[name] ?? "10";
 let n = 1;
 const keys = {
   "key-pupo": "pupo",
@@ -65,6 +68,7 @@ const server = http.createServer((req, res) => {
       for (const k of Object.keys(reduced)) delete reduced[k];
       band = { buyLmt: "200000", sellLmt: "1000", enabled: true };
       failBatchMsg = null;
+      for (const k of Object.keys(levers)) delete levers[k];
       return send({ ok: true });
     }
     if (url.pathname === "/__legs" && req.method === "POST") {
@@ -87,6 +91,15 @@ const server = http.createServer((req, res) => {
     if (url.pathname === "/api/v5/public/mark-price") return send({ code: "0", data: [{ markPx: "64000" }] });
     if (url.pathname === "/api/v5/public/price-limit") return send({ code: "0", data: [band] });
     if (url.pathname === "/api/v5/account/balance") return send({ code: "0", data: [{ details: [{ ccy: "BTC", eq: "1" }] }] });
+    if (url.pathname === "/api/v5/account/leverage-info") {
+      return send({ code: "0", data: [{ instId: url.searchParams.get("instId"), mgnMode: url.searchParams.get("mgnMode"), posSide: "", lever: leverOf(account) }] });
+    }
+    if (url.pathname === "/api/v5/account/set-leverage" && req.method === "POST") {
+      const lv = parseFloat(body && body.lever);
+      if (!(lv >= 1 && lv <= 125) || (body && body.mgnMode) !== "cross") return send({ code: "51000", msg: "Parameter lever error", data: [] });
+      levers[account] = String(body.lever);
+      return send({ code: "0", msg: "", data: [{ instId: body.instId, lever: String(body.lever), mgnMode: body.mgnMode, posSide: "" }] });
+    }
     if (url.pathname === "/api/v5/account/positions") return send({ code: "0", data: legs(account) });
     if (url.pathname === "/api/v5/trade/orders-pending") {
       return send({ code: "0", data: limits.filter((l) => l.account === account).map((l) => ({

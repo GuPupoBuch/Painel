@@ -1,6 +1,6 @@
 // Painel de ordens OKX (porta fiel de /workspace/okx/mkt.py, caminho sem --add).
 // API JSON apenas; a página HTML é servida fora do supabase.co (que reescreve text/html).
-// Rotas: POST /login, GET /session, GET /positions, POST /order, POST /adjust, POST /scale, POST /amend, POST /cancel, POST /logout.
+// Rotas: POST /login, GET /session, GET /positions, POST /order, POST /adjust, POST /scale, POST /amend, POST /cancel, POST /hedge, POST /leverage, POST /logout.
 // /order aceita ordType market|limit (como antes) e também trigger (stop a mercado) e chase.
 // Tamanho por risco+stop segue igual. sizeMode usd|pct abre por valor ou % do saldo, sem exigir risco.
 // Auth: token assinado (Authorization: Bearer) ~90 dias.
@@ -434,8 +434,10 @@ async function fetchPositions() {
   const mark = await markPx();
   const accounts = await Promise.all(ACC.map(async ([P, name]) => {
     try {
-      const [eq, legs, cs, limits, triggers, chases] = await Promise.all([
+      const [eq, legs, cs, limits, triggers, chases, lever] = await Promise.all([
         eq_of(P), legsOf(P), conds(P), pendingLimits(P), algosOf(P, "trigger"), algosOf(P, "chase"),
+        // alavancagem é só informativa: se a leitura falhar, o resto da conta continua aparecendo
+        leverOf(P).catch(() => null),
       ]);
       const net = legs.reduce((s, l) => s + l.pos * (l.posSide === "short" ? -1 : 1), 0);
       const mx = legs.reduce((a: Leg | null, l) => (!a || l.pos > a.pos ? l : a), null);
@@ -483,9 +485,9 @@ async function fetchPositions() {
           maxChaseType: x.maxChaseType ?? null, maxChaseVal: x.maxChaseVal ?? null,
         })),
       ];
-      return { prefix: P, name, net, avg, mark: mk, eq, expo, side: net > 0 ? "long" : net < 0 ? "short" : "zerada", stops, legs: legRows, orders, error: null };
+      return { prefix: P, name, net, avg, mark: mk, eq, expo, lever, side: net > 0 ? "long" : net < 0 ? "short" : "zerada", stops, legs: legRows, orders, error: null };
     } catch (e) {
-      return { prefix: P, name, net: 0, avg: 0, mark, eq: 0, expo: 0, side: "erro", stops: [], legs: [], orders: [], error: "falha ao ler: " + String((e as Error).message || e).slice(0, 160) };
+      return { prefix: P, name, net: 0, avg: 0, mark, eq: 0, expo: 0, lever: null, side: "erro", stops: [], legs: [], orders: [], error: "falha ao ler: " + String((e as Error).message || e).slice(0, 160) };
     }
   }));
   return { mark, accounts };
@@ -1740,6 +1742,39 @@ async function runCancel(prefix: string, algoId: string, dry: boolean, ordId = "
   return out;
 }
 
+// ---------- alavancagem ----------
+// Margem cruzada no BTC-USD-SWAP: no modo long/short a OKX guarda uma alavancagem só para as duas pernas
+// (posSide só é exigido na margem isolada). Mudar a alavancagem não abre nem fecha posição; só muda a margem usada.
+const LEVER_MIN = 1;
+const LEVER_MAX = 125;
+async function leverOf(P: string): Promise<number | null> {
+  const r = await req(P, "GET", "/api/v5/account/leverage-info?instId=" + INST + "&mgnMode=cross");
+  if (r.code !== "0" || !Array.isArray(r.data)) return null;
+  const v = r.data.map((x: J) => parseFloat(x.lever)).find((x: number) => x > 0);
+  return v ?? null;
+}
+async function runLeverage(lever: number, dry: boolean) {
+  const out: J = { lever, dry, aborted: false, abort_msg: null, accounts: [] };
+  out.accounts = await Promise.all(accs().map(async ([P, name]) => {
+    const row: J = { prefix: P, name, lever, before: null, status: "", error: null };
+    row.before = await leverOf(P).catch(() => null);
+    if (dry) { row.status = "prévia"; return row; }
+    try {
+      const e = await req(P, "POST", "/api/v5/account/set-leverage", { instId: INST, lever: String(lever), mgnMode: "cross" });
+      const d = (e.data && e.data[0]) || {};
+      const ok = e.code === "0" && (d.sCode == null || d.sCode === "0");
+      row.status = ok ? "ok" : "falhou";
+      if (!ok) row.error = String(d.sMsg || e.msg || "não mudou a alavancagem").slice(0, 160);
+    } catch (err) {
+      row.status = "falhou";
+      row.error = String((err as Error).message || err).slice(0, 160);
+    }
+    return row;
+  }));
+  if (out.accounts.some((a: J) => a.status === "falhou")) { out.aborted = true; out.abort_msg = "Alguma conta não mudou a alavancagem."; }
+  return out;
+}
+
 // ---------- sessão ----------
 async function issueToken(): Promise<string> {
   const exp = Math.floor(Date.now() / 1000) + SESSION_DAYS * 86400;
@@ -2125,6 +2160,24 @@ const handler = async (req: Request): Promise<Response> => {
         return json(200, { ok: !r.aborted, ...r });
       } finally { orderBusy = false; scope = null; }
     }
+    if (path === "/leverage" && req.method === "POST") {
+      let body: J = {};
+      try { body = await req.json(); } catch { return json(400, { ok: false, error: "Pedido inválido." }); }
+      const lever = num(body.lever);
+      if (lever == null || !Number.isInteger(lever) || lever < LEVER_MIN || lever > LEVER_MAX) {
+        return json(400, { ok: false, error: `Alavancagem inválida: use um número inteiro de ${LEVER_MIN} a ${LEVER_MAX}.` });
+      }
+      const dry = body.dry === true;
+      const sc = accountScope(body.accounts);
+      if (sc === "bad") return json(400, { ok: false, error: "Carteira desconhecida." });
+      if (orderBusy) return json(409, { ok: false, error: "Já tem uma ordem em andamento." });
+      orderBusy = true; scope = sc;
+      try {
+        const r = await runLeverage(lever, dry);
+        console.log(JSON.stringify({ ev: "leverage", ip, lever, dry, aborted: r.aborted, acc: (r.accounts || []).map((a: J) => `${a.name}=${a.before ?? "?"}->${a.lever}${a.error ? "(" + a.error + ")" : ""}`) }));
+        return json(200, { ok: !r.aborted, ...r });
+      } finally { orderBusy = false; scope = null; }
+    }
     return json(404, { ok: false, error: "não encontrado" });
   } catch (e) {
     console.error("erro", String((e as Error).message || e).slice(0, 200));
@@ -2147,5 +2200,5 @@ export const __test = {
   setScope(s: unknown) { const v = accountScope(s); scope = v === "bad" ? null : v; return v; },
   okxTargetAllowed, okxAllowedByEnv, hostedMarkersPresent, okxLiveAuthorized, okxEnvDiagnostics,
   ctFromRisk, ctFromEquityPct, lossBtc, scalePrices, scaleWeights, skewArg, hedgeNumbers, realizedPnlBtc, allocateReduce, splitLots, contractMap,
-  runOrder, runReduce, runAdjust, runScale, runScaleReduce, runScaleAmount, runSized, runAlgo, runAmend, runCancel, runHedge, runHedgeScale, harmonicAvg, scaleRiskLots, fetchPositions, ACC,
+  runOrder, runReduce, runAdjust, runLeverage, leverOf, runScale, runScaleReduce, runScaleAmount, runSized, runAlgo, runAmend, runCancel, runHedge, runHedgeScale, harmonicAvg, scaleRiskLots, fetchPositions, ACC,
 };
