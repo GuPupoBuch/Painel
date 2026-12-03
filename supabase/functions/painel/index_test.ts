@@ -1136,3 +1136,68 @@ Deno.test("hedge a limite respeita o lado do preço", async () => {
   const b = hit("/api/v5/trade/order", "OKX")[0]?.body as any;
   if (ok.aborted || !b || b.side !== "sell" || b.px !== "66000") throw new Error("acima devia vender: " + JSON.stringify(b));
 });
+
+Deno.test("alavancagem: muda em margem cruzada só nas contas do escopo; dry não envia; falha de uma conta aparece", async () => {
+  const { runLeverage, setScope } = __test as any;
+  const levers: Record<string, string> = { OKX: "10", OKX2: "10", OKX3: "20", OKX4: "10" };
+  let refuse: string | null = null;
+  const sent: Call[] = [];
+  const setup = () => {
+    sent.length = 0; reset();
+    setReq(async (P, m, p, body) => {
+      sent.push({ P, m, p, body });
+      if (p.startsWith("/api/v5/account/leverage-info")) {
+        if (!p.includes("mgnMode=cross") || !p.includes("instId=BTC-USD-SWAP")) throw new Error("leitura fora da margem cruzada: " + p);
+        return { code: "0", data: [{ instId: "BTC-USD-SWAP", mgnMode: "cross", posSide: "", lever: levers[P] }] };
+      }
+      if (p === "/api/v5/account/set-leverage") {
+        if (P === refuse) return { code: "59107", msg: "Leverage exceeds the max", data: [] };
+        levers[P] = String((body as any).lever);
+        return { code: "0", data: [{ lever: (body as any).lever }] };
+      }
+      throw new Error("chamada inesperada " + p);
+    });
+  };
+
+  // dry: só lê, nada de POST
+  setup(); setScope(null);
+  let r = await runLeverage(15, true);
+  if (sent.some((c) => c.m === "POST")) throw new Error("dry enviou");
+  if (r.accounts.length !== 4 || r.accounts.find((a: any) => a.prefix === "OKX3").before !== 20) throw new Error("dry: leitura errada " + JSON.stringify(r.accounts));
+
+  // carteira selecionada: só ela, com instId, lever em texto e mgnMode cross
+  setup(); setScope(["pai"]);
+  r = await runLeverage(25, false);
+  const posts = sent.filter((c) => c.m === "POST");
+  if (posts.length !== 1 || posts[0].P !== "OKX2") throw new Error("escopo: " + JSON.stringify(posts));
+  const b = posts[0].body as any;
+  if (b.instId !== "BTC-USD-SWAP" || b.lever !== "25" || b.mgnMode !== "cross" || "posSide" in b) throw new Error("corpo: " + JSON.stringify(b));
+  if (r.aborted || r.accounts[0].before !== 10 || levers.OKX !== "10") throw new Error("outras contas mexidas");
+
+  // todas, com uma recusa: as outras mudam e a recusa volta com o motivo
+  setup(); setScope(null); refuse = "OKX4";
+  r = await runLeverage(30, false);
+  if (!r.aborted) throw new Error("recusa não abortou");
+  const t = r.accounts.find((a: any) => a.prefix === "OKX4");
+  if (t.status !== "falhou" || !String(t.error).includes("max")) throw new Error("motivo sumiu " + JSON.stringify(t));
+  const now = { ...levers };
+  if (now.OKX !== "30" || now.OKX3 !== "30" || now.OKX4 !== "10") throw new Error("estado " + JSON.stringify(now));
+  setScope(null);
+});
+
+Deno.test("alavancagem: posições trazem a alavancagem e não quebram se a leitura falhar", async () => {
+  install();
+  setReq(async (P, m, p) => {
+    if (p.startsWith("/api/v5/account/leverage-info")) {
+      if (P === "OKX2") throw new Error("timeout");
+      return { code: "0", data: [{ lever: P === "OKX3" ? "20" : "10" }] };
+    }
+    if (p.startsWith("/api/v5/public/mark-price")) return { code: "0", data: [{ markPx: "64100" }] };
+    if (p.startsWith("/api/v5/account/balance")) return { code: "0", data: [{ details: [{ ccy: "BTC", eq: "1" }] }] };
+    return { code: "0", data: [] };
+  });
+  const r = await fetchPositions();
+  const by = Object.fromEntries(r.accounts.map((a: any) => [a.prefix, a]));
+  if (by.OKX.lever !== 10 || by.OKX3.lever !== 20) throw new Error("alavancagem: " + JSON.stringify(r.accounts.map((a: any) => a.lever)));
+  if (by.OKX2.lever !== null || by.OKX2.error) throw new Error("falha na leitura derrubou a conta: " + JSON.stringify(by.OKX2));
+});

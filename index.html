@@ -387,6 +387,16 @@ button.refresh{min-height:44px;padding:0 12px;background:transparent;color:var(-
   .d-two{display:grid;grid-template-columns:1fr 1fr;gap:4px}
   .d-two .field{margin-top:0}
   .d-range{width:100%;margin:4px 0;accent-color:var(--accent)}
+  .d-lev{display:flex;align-items:center;gap:10px;margin-top:8px}
+  .d-lev-k{flex:0 0 auto;font-size:10px;font-weight:700;letter-spacing:.08em;color:#7d8792}
+  #desk-order .d-lev .d-range{flex:1;min-width:0;margin:0;accent-color:var(--green)}
+  .d-lev-v{flex:0 0 auto;display:flex;align-items:baseline;border-bottom:1px dotted #d7dde3;font-family:var(--mono);font-size:13px;font-weight:650;letter-spacing:0;text-transform:none;color:#d7dde3;cursor:text}
+  #desk-order .d-lev-v input,html.in-app #desk-order .d-lev-v input{width:3.2ch;height:22px;padding:0;border:0;background:transparent;text-align:right;font:inherit;color:inherit}
+  #desk-order .d-lev-v input:focus{outline:none}
+  .d-lev-v:focus-within{border-bottom-color:var(--green)}
+  .d-lev-done{width:100%;min-height:28px;margin-top:6px;border:0;border-radius:var(--r);background:var(--green);color:#04140c;font-size:12px;font-weight:700;letter-spacing:.06em}
+  .d-lev-done:disabled{opacity:.35;cursor:default}
+  html.in-app .d-lev-done{min-height:40px}
   .d-togs,.unit-row{display:flex;gap:0;border-bottom:1px solid #1f2428}
   .d-tog,.unit-row button{flex:1;min-height:28px;background:transparent;color:#7d8792;border:0;border-bottom:1px solid transparent;border-radius:0;margin-bottom:-1px;font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
   .d-tog.on,.unit-row button.on{color:var(--accent);border-bottom-color:var(--accent);background:transparent}
@@ -741,6 +751,13 @@ select.kind,.d-top select,.d-hd select,#desk-order select.kind,#desk-order selec
       <select id="d-symbol" aria-label="Símbolo"><option>BTC-USD-SWAP</option></select>
       <select id="d-filter" aria-label="Contas na tela"></select>
     </div>
+    <div class="d-lev" id="d-lev" title="Alavancagem (margem cruzada) das contas selecionadas">
+      <span class="d-lev-k">LEV</span>
+      <input id="d-lev-range" class="d-range" type="range" min="1" max="125" step="1" value="10" aria-label="Alavancagem">
+      <label class="d-lev-v"><input id="d-lev-input" type="text" inputmode="numeric" autocomplete="off" value="10" maxlength="3" aria-label="Alavancagem em x"><span>x</span></label>
+    </div>
+    <button type="button" id="d-lev-done" class="d-lev-done">DONE</button>
+    <p id="d-lev-msg" class="d-note hidden"></p>
     <div class="d-k">Grupo</div>
     <div class="unit-row" id="d-groups">
       <button type="button" data-group="limite" class="on">Limite</button>
@@ -2819,6 +2836,7 @@ async function loadPositions() {
     }
     if (data.mark && lastPx == null) setPx(data.mark);
     lastAccounts = data.accounts; renderAllPos();
+    paintLev();
     checkNotify(lastAccounts);
     redrawChartLines();
   } catch (e) {
@@ -2826,6 +2844,85 @@ async function loadPositions() {
     $("pos-body").innerHTML = msg; $("adj-pos-body").innerHTML = msg;
   }
 }
+
+// ---------- alavancagem (LEV) ----------
+// Barra e campo andam juntos. Mostram a alavancagem atual das contas na tela até o usuário mexer (levDirty).
+// DONE manda POST /leverage só para a carteira selecionada (ou as 4 em "Todas"). Não abre nem fecha posição.
+const LEV_MIN = 1, LEV_MAX = 125;
+let levDirty = false, levBusy = false;
+function levAccounts() {
+  return (lastAccounts || []).filter((a) => !a.error && (deskFilter === "todas" || a.name === deskFilter));
+}
+function levValues() { return [...new Set(levAccounts().map((a) => a.lever).filter((v) => v > 0))]; }
+function levTyped() {
+  const s = String($("d-lev-input").value).trim();
+  return /^\d{1,3}$/.test(s) ? parseInt(s, 10) : NaN;
+}
+function levMsg(text, isErr) {
+  const el = $("d-lev-msg");
+  el.textContent = text || "";
+  el.classList.toggle("err", !!isErr);
+  show(el, !!text);
+}
+function paintLev() {
+  if (!$("d-lev")) return;
+  const vals = levValues();
+  const cur = vals.length === 1 ? vals[0] : null;
+  if (!levDirty && cur != null) { $("d-lev-range").value = cur; $("d-lev-input").value = cur; }
+  const v = levTyped();
+  const valid = v >= LEV_MIN && v <= LEV_MAX;
+  // mesma alavancagem em todas as contas e igual ao valor digitado: não tem o que mudar
+  $("d-lev-done").disabled = levBusy || !valid || (cur != null && v === cur);
+  if (!levBusy && !levDirty && vals.length > 1) levMsg("Contas com alavancagens diferentes: " + vals.sort((a, b) => a - b).map((x) => x + "x").join(", ") + ". DONE iguala todas.");
+  else if (!levBusy && levDirty && !valid) levMsg(`Use um número inteiro de ${LEV_MIN} a ${LEV_MAX}.`, true);
+  else if (!levBusy && $("d-lev-msg").classList.contains("err") && valid) levMsg("");
+}
+async function sendLev() {
+  const v = levTyped();
+  if (levBusy || !(v >= LEV_MIN && v <= LEV_MAX)) { paintLev(); return; }
+  levBusy = true;
+  $("d-lev-done").disabled = true;
+  $("d-lev-done").textContent = "…";
+  levMsg("");
+  const body = { lever: v };
+  if (deskFilter !== "todas") body.accounts = [deskFilter];
+  try {
+    const { res, data } = await api("/leverage", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (res.status === 401) return;
+    const fails = (data.accounts || []).filter((a) => a.status === "falhou");
+    if (!res.ok || data.ok === false) {
+      const why = fails.length ? fails.map((a) => `${a.name}: ${a.error || "falhou"}`).join("\n") : (data.abort_msg || data.error || "Não mudou a alavancagem.");
+      levMsg(why, true);
+    } else {
+      levDirty = false;
+      levMsg(`Alavancagem ${v}x ${deskFilter === "todas" ? "nas 4 contas" : "na carteira " + deskFilter}.`);
+    }
+    loadPositions();
+  } catch (e) {
+    levMsg("Não consegui falar com o servidor.", true);
+  } finally {
+    levBusy = false;
+    $("d-lev-done").textContent = "DONE";
+    paintLev();
+  }
+}
+$("d-lev-range").addEventListener("input", () => {
+  levDirty = true;
+  $("d-lev-input").value = $("d-lev-range").value;
+  paintLev();
+});
+$("d-lev-input").addEventListener("input", () => {
+  levDirty = true;
+  const v = levTyped();
+  if (v >= LEV_MIN && v <= LEV_MAX) $("d-lev-range").value = v;
+  paintLev();
+});
+$("d-lev-input").addEventListener("focus", () => { try { $("d-lev-input").select(); } catch (e) {} });
+$("d-lev-input").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); sendLev(); }
+  if (ev.key === "Escape") { levDirty = false; levMsg(""); paintLev(); $("d-lev-input").blur(); }
+});
+$("d-lev-done").onclick = () => sendLev();
 
 function renderResult(data) {
   const rows = data.accounts || [];
@@ -4018,6 +4115,8 @@ function setDeskFilter(v) {
   renderAllPos();
   paintKind();
   redrawChartLines();
+  // outra carteira: a barra volta a mostrar a alavancagem dela
+  levDirty = false; levMsg(""); paintLev();
 }
 // Texto de destino da ordem, segundo a carteira selecionada
 function contasTxt() { return deskFilter === "todas" ? "as 4 contas" : "a carteira " + deskFilter; }

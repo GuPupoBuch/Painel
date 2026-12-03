@@ -797,3 +797,65 @@ test("avisos: ordem posicionada mostra aviso sem som; execução mostra aviso co
   await fill.locator(".toast-x").click();
   await expect(page.locator("#toasts .toast.fill")).toHaveCount(0);
 });
+
+test("LEV: barra e campo andam juntos; DONE muda a alavancagem só da carteira na tela", async ({ page }) => {
+  const isDesk = await desk(page);
+  const pick = async (acc: string) => {
+    if (isDesk) await page.selectOption("#d-filter", acc);
+    else await page.click(`#accts .chip[data-acct="${acc}"]`);
+  };
+  const levPosts = async () => {
+    const all = (await fetch("http://127.0.0.1:8788/__calls").then((r) => r.json())) as { method: string; path: string; account: string; body: Body }[];
+    return all.filter((c) => c.method === "POST" && c.path === "/api/v5/account/set-leverage");
+  };
+  const done = async () => {
+    const wait = page.waitForResponse((r) => r.url().includes(":8000/leverage") && r.request().method() === "POST");
+    await page.click("#d-lev-done");
+    const res = await wait;
+    expect(res.ok()).toBeTruthy();
+    return JSON.parse(res.request().postData() || "{}");
+  };
+  const input = page.locator("#d-lev-input"), range = page.locator("#d-lev-range"), btn = page.locator("#d-lev-done");
+
+  // começa com a alavancagem atual das contas (mock: 10x) e sem nada a mudar
+  await pick("todas");
+  await expect(input).toHaveValue("10");
+  await expect(range).toHaveValue("10");
+  await expect(btn).toBeDisabled();
+
+  // digitar move a barra; arrastar a barra muda o número
+  await input.fill("25");
+  await expect(range).toHaveValue("25");
+  await expect(btn).toBeEnabled();
+  await range.fill("40");
+  await expect(input).toHaveValue("40");
+  await input.fill("200");
+  await expect(btn).toBeDisabled();
+  await expect(page.locator("#d-lev-msg")).toContainText("1 a 125");
+  await input.fill("25");
+
+  // Todas: as 4 contas, margem cruzada, sem lista de contas no pedido
+  let body = await done();
+  expect(body).toEqual({ lever: 25 });
+  let sent = await levPosts();
+  expect(sent.map((c) => c.account).sort()).toEqual(["mãe", "pai", "pupo", "tcheco"]);
+  for (const c of sent) expect(c.body).toEqual({ instId: "BTC-USD-SWAP", lever: "25", mgnMode: "cross" });
+  await expect(page.locator("#d-lev-msg")).toContainText("25x nas 4 contas");
+  await expect(btn).toBeDisabled();
+
+  // carteira selecionada: só ela (Enter no campo também confirma)
+  await pick("pai");
+  await expect(input).toHaveValue("25");
+  await input.fill("50");
+  const waitPai = page.waitForResponse((r) => r.url().includes(":8000/leverage") && r.request().method() === "POST");
+  await input.press("Enter");
+  body = JSON.parse((await waitPai).request().postData() || "{}");
+  expect(body).toEqual({ lever: 50, accounts: ["pai"] });
+  sent = (await levPosts()).filter((c) => c.body.lever === "50");
+  expect(sent.map((c) => c.account)).toEqual(["pai"]);
+
+  // de volta em Todas: alavancagens diferentes aparecem e DONE iguala
+  await pick("todas");
+  await expect(page.locator("#d-lev-msg")).toContainText("25x, 50x");
+  await expect(btn).toBeEnabled();
+});
