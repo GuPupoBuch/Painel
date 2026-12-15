@@ -303,3 +303,56 @@ test("toque no celular preenche o limite; pan e pinça não preenchem", async ({
   await page.screenshot({ path: path.join(ART, "painel-mobile-390.png"), fullPage: true });
   await context.close();
 });
+
+test("celular: arrastar o eixo de preços na vertical dá zoom no preço, como no PC", async ({ browser }) => {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  const page = await context.newPage();
+  await installMocks(page);
+  await boot(page);
+  await page.fill("#d-price", "100000");
+  // o foco no campo rola a página até ele (60 ms depois); solta o foco e espera antes de mostrar o gráfico
+  await page.locator("#d-price").blur();
+  await page.waitForTimeout(150);
+  await revealChart(page);
+  const box = await page.locator("#chart").boundingBox();
+  const axisW = await page.evaluate(() => window.__painel.axisWidth());
+  expect(axisW).toBeGreaterThan(20);
+  const span = () => page.evaluate(() => {
+    const h = document.getElementById("chart").clientHeight;
+    return window.__painel.priceAt(Math.round(h * 0.2)) - window.__painel.priceAt(Math.round(h * 0.8));
+  });
+  const scrollBefore = await page.evaluate(() => window.scrollY);
+  const before = await span();
+  const cdp = await context.newCDPSession(page);
+  const x = box.x + box.width - axisW / 2;
+  const y0 = box.y + box.height * 0.35;
+  const touch = (type, y) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1 }],
+  });
+  await touch("touchStart", y0);
+  for (let i = 1; i <= 12; i++) await touch("touchMove", y0 + i * 12);
+  await touch("touchEnd", y0 + 144);
+  await page.waitForTimeout(150);
+  const after = await span();
+  // arrastar para baixo no eixo comprime o preço: a mesma faixa de altura cobre mais preço
+  expect(after).toBeGreaterThan(before * 1.15);
+  // a página não rola junto, e o gesto não vira clique de preço
+  expect(await page.evaluate(() => window.scrollY)).toBe(scrollBefore);
+  await expect(page.locator("#d-price")).toHaveValue("100000");
+  // fora do eixo, arrastar na vertical continua rolando a página (não prende o dedo no gráfico)
+  const px = box.x + box.width * 0.4;
+  const ptouch = (type, y) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{ x: px, y, id: 2 }],
+  });
+  const zoomed = await span();
+  await ptouch("touchStart", y0 + 120);
+  for (let i = 1; i <= 8; i++) await ptouch("touchMove", y0 + 120 - i * 15);
+  await ptouch("touchEnd", y0);
+  await page.waitForTimeout(150);
+  expect(await span()).toBeCloseTo(zoomed, 0);
+  await context.close();
+});
