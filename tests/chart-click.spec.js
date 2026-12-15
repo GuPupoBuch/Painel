@@ -422,8 +422,14 @@ test("celular: arrastar o gráfico para trás e voltar para a aba mantém a posi
   await touch("touchStart", x0);
   for (let i = 1; i <= 12; i++) await touch("touchMove", x0 + i * 18);
   await touch("touchEnd", x0 + 216);
+  // no toque o gráfico ainda desliza por inércia depois de soltar: espera parar
+  let left = null;
+  await expect.poll(async () => {
+    const prev = left;
+    left = await page.evaluate(() => window.__painel.viewTime());
+    return !!prev && prev.time === left.time && prev.span === left.span;
+  }, { intervals: [300] }).toBe(true);
   await page.waitForTimeout(400);
-  const left = await page.evaluate(() => window.__painel.viewTime());
   expect(left.live).toBe(false);
   candleShift = 4;
   await backToTab(page);

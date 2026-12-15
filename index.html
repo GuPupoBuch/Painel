@@ -1396,10 +1396,13 @@ function initChart() {
 // Se a última vela estava à vista, segue o ao vivo.
 const VIEW_KEY = "painel_view";
 let viewHold = false, viewTimer = null;
+// o gráfico só aplica a posição pedida no próximo quadro: até lá, ela é a posição que vale
+let pendingView = null, pendingSeq = 0;
 function readView() {
   try { const v = JSON.parse(localStorage.getItem(VIEW_KEY) || "null"); return v && v.tf === bar ? v : null; } catch (e) { return null; }
 }
 function captureView() {
+  if (pendingView && pendingView.tf === bar) return pendingView;
   if (!chart || !lastCandles.length) return null;
   const r = chart.timeScale().getVisibleLogicalRange();
   if (!r || !(r.to > r.from)) return null;
@@ -1419,14 +1422,28 @@ function queueSaveView() {
   clearTimeout(viewTimer);
   viewTimer = setTimeout(saveView, 250);
 }
+function holdPending(v) {
+  pendingView = v;
+  const seq = ++pendingSeq;
+  requestAnimationFrame(() => requestAnimationFrame(() => { if (seq === pendingSeq) pendingView = null; }));
+}
 function restoreView(v) {
   const ts = chart.timeScale();
-  if (!v || v.live || !(v.span > 0) || !lastCandles.length) { ts.scrollToRealTime(); return; }
+  const live = () => { ts.scrollToRealTime(); holdPending({ tf: bar, live: true }); };
+  if (!v || v.live || !(v.span > 0) || !lastCandles.length) { live(); return; }
   const i = lastCandles.findIndex((c) => c.time >= v.time);
-  if (i < 0) { ts.scrollToRealTime(); return; }
+  if (i < 0) { live(); return; }
+  if (lastCandles[i].time === v.time) {
+    const to = i + (v.off || 0);
+    ts.setVisibleLogicalRange({ from: to - v.span, to });
+    holdPending({ tf: bar, live: false, time: v.time, off: v.off || 0, span: v.span });
+    return;
+  }
   // a vela guardada é mais antiga que as carregadas: mostra o começo do que há
-  const to = lastCandles[i].time === v.time ? i + (v.off || 0) : Math.min(v.span, lastCandles.length - 1);
+  const to = Math.min(v.span, lastCandles.length - 1);
   ts.setVisibleLogicalRange({ from: to - v.span, to });
+  const j = Math.floor(to);
+  holdPending({ tf: bar, live: false, time: lastCandles[j].time, off: to - j, span: v.span });
 }
 // live: vai para a vela mais recente (troca de tempo gráfico); senão mantém onde o gráfico estava
 async function loadCandles(opts) {
