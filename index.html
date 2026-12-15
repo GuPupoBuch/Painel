@@ -1407,7 +1407,8 @@ function captureView() {
   const r = chart.timeScale().getVisibleLogicalRange();
   if (!r || !(r.to > r.from)) return null;
   const last = lastCandles.length - 1;
-  if (r.to >= last) return { tf: bar, live: true };
+  // última vela à vista: guarda o espaço à direita dela e quantas velas cabem, e segue o ao vivo
+  if (r.to >= last) return { tf: bar, live: true, off: r.to - last, span: r.to - r.from };
   const i = Math.max(0, Math.min(last, Math.floor(r.to)));
   return { tf: bar, live: false, time: lastCandles[i].time, off: r.to - i, span: r.to - r.from };
 }
@@ -1430,7 +1431,15 @@ function holdPending(v) {
 function restoreView(v) {
   const ts = chart.timeScale();
   const live = () => { ts.scrollToRealTime(); holdPending({ tf: bar, live: true }); };
-  if (!v || v.live || !(v.span > 0) || !lastCandles.length) { live(); return; }
+  if (!v || !(v.span > 0) || !lastCandles.length) { live(); return; }
+  if (v.live) {
+    if (!(v.off >= 0)) { live(); return; }
+    // a última vela (a nova, se chegaram velas) fica no mesmo lugar da tela, com o mesmo zoom
+    const to = lastCandles.length - 1 + v.off;
+    ts.setVisibleLogicalRange({ from: to - v.span, to });
+    holdPending({ tf: bar, live: true, off: v.off, span: v.span });
+    return;
+  }
   const i = lastCandles.findIndex((c) => c.time >= v.time);
   if (i < 0) { live(); return; }
   if (lastCandles[i].time === v.time) {
@@ -5109,7 +5118,7 @@ window.__painel = {
     const r = chart.timeScale().getVisibleLogicalRange();
     if (!r) return null;
     const i = Math.max(0, Math.min(lastCandles.length - 1, Math.floor(r.to)));
-    return { time: lastCandles[i].time, live: r.to >= lastCandles.length - 1, span: r.to - r.from };
+    return { time: lastCandles[i].time, live: r.to >= lastCandles.length - 1, span: r.to - r.from, off: r.to - (lastCandles.length - 1) };
   },
   axisWidth() { try { return chart ? chart.priceScale("right").width() : 0; } catch (e) { return 0; } },
   scalePlan() { return typeof scalePlan === "function" ? scalePlan() : null; },
