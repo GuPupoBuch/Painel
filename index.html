@@ -105,6 +105,9 @@ html[data-tf="1M"] .tf[data-bar="1M"]{color:var(--text);border-bottom-color:var(
 .chart-wrap{position:relative;min-width:0;max-width:100%}
 #chart{width:100%;height:58vh;min-height:360px;border-radius:0;overflow:hidden;background:var(--bg);border:1px solid var(--line);overscroll-behavior:contain;scroll-margin-top:calc(132px + env(safe-area-inset-top));touch-action:pan-y}
 #chart.dragging{touch-action:none;cursor:ns-resize}
+/* eixo de preços (última coluna das linhas do gráfico; a última linha é o eixo do tempo): o dedo arrasta o eixo
+   para dar zoom no preço, como o mouse no PC, em vez de rolar a página */
+#chart table tr:not(:last-child)>td:last-child{touch-action:none}
 #chart.line-hover,#chart.line-hover *,#chart.dragging,#chart.dragging *{cursor:ns-resize!important}
 body.dragging-order{overflow:hidden;touch-action:none}
 /* botão de ligar/desligar as linhas de prévia, no canto do gráfico (à esquerda do eixo de preços) */
@@ -2299,6 +2302,20 @@ function onPriceAxis(ev) {
   const p = pointOf(ev);
   return p.x >= el.getBoundingClientRect().right - w;
 }
+// toque no eixo de preços (celular): a biblioteca só arrasta o eixo na vertical com vertTouchDrag ligado.
+// Liga só enquanto o dedo está no eixo; no resto do gráfico arrastar na vertical continua rolando a página.
+let axisTouch = false;
+function beginAxisTouch(ev) {
+  const touch = ev.pointerType === "touch" || !!(ev.touches && ev.touches.length);
+  if (!touch || !chart || axisTouch) return;
+  axisTouch = true;
+  chart.applyOptions({ handleScroll: { vertTouchDrag: true } });
+}
+function endAxisTouch() {
+  if (!axisTouch) return;
+  axisTouch = false;
+  if (chart && !drag) chart.applyOptions({ handleScroll: { vertTouchDrag: false } });
+}
 // duplo clique no eixo de preços: o zoom do preço volta para o automático
 function resetPriceZoom(ev) {
   if (!chart || !onPriceAxis(ev)) return;
@@ -2324,7 +2341,7 @@ function onChartDown(ev) {
   if (ev.target && ev.target.closest && ev.target.closest("button, input, select, a, textarea")) return;
   if (ev.button != null && ev.button !== 0) return;
   if (!eventOnChart(ev)) return;
-  if (onPriceAxis(ev)) return; // deixa o gráfico fazer o zoom
+  if (onPriceAxis(ev)) { beginAxisTouch(ev); return; } // deixa o gráfico fazer o zoom (no toque também)
   if (ev.touches && ev.touches.length > 1) {
     if (chartGesture) chartGesture.pinch = true;
     else chartGesture = { pinch: true, moved: true, id: -1, x: 0, y: 0 };
@@ -2354,6 +2371,7 @@ function onChartUp(ev) {
   if (ev.__painelUp) return;
   ev.__painelUp = true;
   if (ev.pointerId != null) downPointers.delete(ev.pointerId);
+  if (/(up|end|cancel)$/.test(ev.type)) endAxisTouch();
   if (ev.type === "pointercancel" || ev.type === "touchcancel") {
     chartGesture = null;
     if (drag) cancelDrag();
@@ -5022,6 +5040,7 @@ window.__painel = {
     return r ? { from: r.from, to: r.to } : null;
   },
   fmt(p) { return fmtTick(p); },
+  axisWidth() { try { return chart ? chart.priceScale("right").width() : 0; } catch (e) { return 0; } },
   scalePlan() { return typeof scalePlan === "function" ? scalePlan() : null; },
   hedgeLadder() { return typeof hedgeScalePlan === "function" ? hedgeScalePlan() : null; },
   notify() { return { ...notifyStats, base: !!notifyBase }; },
