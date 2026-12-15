@@ -406,6 +406,34 @@ test("PC: se estava no ao vivo, continua no ao vivo ao voltar com velas novas", 
   expect(v.live).toBe(true);
 });
 
+test("PC: espaço vazio à direita das últimas velas continua igual ao voltar para a aba e ao recarregar", async ({ page }) => {
+  await boot(page);
+  const start = await page.evaluate(() => window.__painel.viewTime());
+  const spot = await pickSpot(page);
+  // arrasta para a esquerda: as últimas velas saem da borda e fica espaço vazio à direita
+  await page.mouse.move(spot.x + 200, spot.y);
+  await page.mouse.down();
+  await page.mouse.move(spot.x - 60, spot.y, { steps: 10 });
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  const left = await page.evaluate(() => window.__painel.viewTime());
+  expect(left.live).toBe(true);
+  expect(left.off).toBeGreaterThan(start.off + 5);
+  candleShift = 2;
+  await backToTab(page);
+  await page.waitForTimeout(600);
+  const back = await page.evaluate(() => window.__painel.viewTime());
+  expect(back.live).toBe(true);
+  expect(back.off).toBeCloseTo(left.off, 1);
+  expect(back.span).toBeCloseTo(left.span, 1);
+  await page.reload();
+  await boot(page);
+  await page.waitForTimeout(600);
+  const reloaded = await page.evaluate(() => window.__painel.viewTime());
+  expect(reloaded.off).toBeCloseTo(left.off, 1);
+  expect(reloaded.span).toBeCloseTo(left.span, 1);
+});
+
 test("celular: arrastar o gráfico para trás e voltar para a aba mantém a posição", async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
