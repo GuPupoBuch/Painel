@@ -8,8 +8,11 @@ const ART = path.join(__dirname, "..", "test-results", "capturas");
 // a página local só fala com o backend de teste; aqui ele é simulado
 const LOCAL_API = "http://127.0.0.1:8000/";
 
+// velas novas que "chegaram" desde a primeira leitura (cada uma empurra a lista uma hora para frente)
+let candleShift = 0;
+
 function buildCandles() {
-  const start = Date.UTC(2026, 0, 1);
+  const start = Date.UTC(2026, 0, 1) + candleShift * 3600000;
   const rows = [];
   for (let i = 0; i < 300; i++) {
     const mid = 100000 + Math.sin(i / 6) * 1500;
@@ -128,6 +131,7 @@ async function clickChart(page, spot) {
 
 test.beforeEach(async ({ page }) => {
   posts = [];
+  candleShift = 0;
   await installMocks(page);
 });
 
@@ -354,5 +358,86 @@ test("celular: arrastar o eixo de preços na vertical dá zoom no preço, como n
   await ptouch("touchEnd", y0);
   await page.waitForTimeout(150);
   expect(await span()).toBeCloseTo(zoomed, 0);
+  await context.close();
+});
+
+// volta para a aba: o gráfico relê as velas; deve continuar na mesma vela, mesmo com velas novas
+async function backToTab(page) {
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(400);
+}
+
+test("PC: o gráfico fica onde foi deixado ao voltar para a aba e ao recarregar", async ({ page }) => {
+  await boot(page);
+  const start = await page.evaluate(() => window.__painel.viewTime());
+  expect(start.live).toBe(true);
+  const spot = await pickSpot(page);
+  await page.mouse.move(spot.x, spot.y);
+  await page.mouse.down();
+  await page.mouse.move(spot.x + 300, spot.y, { steps: 10 });
+  await page.mouse.up();
+  await page.mouse.move(spot.x, spot.y);
+  await page.mouse.wheel(0, -300);
+  await page.waitForTimeout(400);
+  const left = await page.evaluate(() => window.__painel.viewTime());
+  expect(left.live).toBe(false);
+  candleShift = 3;
+  await backToTab(page);
+  const back = await page.evaluate(() => window.__painel.viewTime());
+  expect(back.time).toBe(left.time);
+  expect(back.live).toBe(false);
+  expect(back.span).toBeCloseTo(left.span, 1);
+  await page.reload();
+  await boot(page);
+  await page.waitForTimeout(300);
+  const reloaded = await page.evaluate(() => window.__painel.viewTime());
+  expect(reloaded.time).toBe(left.time);
+  expect(reloaded.span).toBeCloseTo(left.span, 1);
+  // trocar o tempo gráfico vai para as velas mais recentes
+  await page.locator('#tfs .tf[data-bar="4H"]').click();
+  await expect.poll(() => page.evaluate(() => window.__painel.viewTime() && window.__painel.viewTime().live)).toBe(true);
+});
+
+test("PC: se estava no ao vivo, continua no ao vivo ao voltar com velas novas", async ({ page }) => {
+  await boot(page);
+  candleShift = 2;
+  await backToTab(page);
+  const v = await page.evaluate(() => window.__painel.viewTime());
+  expect(v.live).toBe(true);
+});
+
+test("celular: arrastar o gráfico para trás e voltar para a aba mantém a posição", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await installMocks(page);
+  await boot(page);
+  await revealChart(page);
+  const box = await page.locator("#chart").boundingBox();
+  const cdp = await context.newCDPSession(page);
+  const y = box.y + box.height * 0.5;
+  const x0 = box.x + box.width * 0.2;
+  const touch = (type, x) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1 }],
+  });
+  await touch("touchStart", x0);
+  for (let i = 1; i <= 12; i++) await touch("touchMove", x0 + i * 18);
+  await touch("touchEnd", x0 + 216);
+  // no toque o gráfico ainda desliza por inércia depois de soltar: espera parar
+  let left = null;
+  await expect.poll(async () => {
+    const prev = left;
+    left = await page.evaluate(() => window.__painel.viewTime());
+    return !!prev && prev.time === left.time && prev.span === left.span;
+  }, { intervals: [300] }).toBe(true);
+  await page.waitForTimeout(400);
+  expect(left.live).toBe(false);
+  candleShift = 4;
+  await backToTab(page);
+  const back = await page.evaluate(() => window.__painel.viewTime());
+  expect(back.time).toBe(left.time);
+  await page.reload();
+  await boot(page);
+  await page.waitForTimeout(300);
+  expect((await page.evaluate(() => window.__painel.viewTime())).time).toBe(left.time);
   await context.close();
 });

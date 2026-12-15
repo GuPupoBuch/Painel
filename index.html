@@ -1386,17 +1386,79 @@ function initChart() {
     const row = lastCandles.find((c) => c.time === d.time);
     paintLegend({ open: d.open, high: d.high, low: d.low, close: d.close, volume: row ? row.volume : null });
   });
+  chart.timeScale().subscribeVisibleLogicalRangeChange(queueSaveView);
   bindChartDrag();
   syncVolume();
   return true;
 }
-async function loadCandles() {
+// ---------- posição do gráfico: fica onde ficou (troca de aba/janela, app em segundo plano, recarga da página) ----------
+// Guarda a vela da borda direita pelo horário (as posições mudam quando chegam velas novas) e quantas velas cabem.
+// Se a última vela estava à vista, segue o ao vivo.
+const VIEW_KEY = "painel_view";
+let viewHold = false, viewTimer = null;
+// o gráfico só aplica a posição pedida no próximo quadro: até lá, ela é a posição que vale
+let pendingView = null, pendingSeq = 0;
+function readView() {
+  try { const v = JSON.parse(localStorage.getItem(VIEW_KEY) || "null"); return v && v.tf === bar ? v : null; } catch (e) { return null; }
+}
+function captureView() {
+  if (pendingView && pendingView.tf === bar) return pendingView;
+  if (!chart || !lastCandles.length) return null;
+  const r = chart.timeScale().getVisibleLogicalRange();
+  if (!r || !(r.to > r.from)) return null;
+  const last = lastCandles.length - 1;
+  if (r.to >= last) return { tf: bar, live: true };
+  const i = Math.max(0, Math.min(last, Math.floor(r.to)));
+  return { tf: bar, live: false, time: lastCandles[i].time, off: r.to - i, span: r.to - r.from };
+}
+function saveView() {
+  if (viewHold) return;
+  const v = captureView();
+  if (!v) return;
+  try { localStorage.setItem(VIEW_KEY, JSON.stringify(v)); } catch (e) {}
+}
+function queueSaveView() {
+  if (viewHold) return;
+  clearTimeout(viewTimer);
+  viewTimer = setTimeout(saveView, 250);
+}
+function holdPending(v) {
+  pendingView = v;
+  const seq = ++pendingSeq;
+  requestAnimationFrame(() => requestAnimationFrame(() => { if (seq === pendingSeq) pendingView = null; }));
+}
+function restoreView(v) {
+  const ts = chart.timeScale();
+  const live = () => { ts.scrollToRealTime(); holdPending({ tf: bar, live: true }); };
+  if (!v || v.live || !(v.span > 0) || !lastCandles.length) { live(); return; }
+  const i = lastCandles.findIndex((c) => c.time >= v.time);
+  if (i < 0) { live(); return; }
+  if (lastCandles[i].time === v.time) {
+    const to = i + (v.off || 0);
+    ts.setVisibleLogicalRange({ from: to - v.span, to });
+    holdPending({ tf: bar, live: false, time: v.time, off: v.off || 0, span: v.span });
+    return;
+  }
+  // a vela guardada é mais antiga que as carregadas: mostra o começo do que há
+  const to = Math.min(v.span, lastCandles.length - 1);
+  ts.setVisibleLogicalRange({ from: to - v.span, to });
+  const j = Math.floor(to);
+  holdPending({ tf: bar, live: false, time: lastCandles[j].time, off: to - j, span: v.span });
+}
+// live: vai para a vela mais recente (troca de tempo gráfico); senão mantém onde o gráfico estava
+async function loadCandles(opts) {
   if (!series) return;
   try {
     const r = await fetch(`https://www.okx.com/api/v5/market/candles?instId=${INST}&bar=${bar}&limit=300`);
     const j = await r.json();
-    paintCandles((j.data || []).map(toBar).reverse());
-    chart.timeScale().scrollToRealTime();
+    const view = opts && opts.live ? null : (captureView() || readView());
+    clearTimeout(viewTimer);
+    viewHold = true;
+    try {
+      paintCandles((j.data || []).map(toBar).reverse());
+      restoreView(view);
+    } finally { viewHold = false; }
+    saveView();
   } catch (e) { /* WS segue atualizando */ }
 }
 
@@ -1449,7 +1511,9 @@ function startStreams() {
     const p = parseFloat(m.data[0] && m.data[0].markPx); if (p > 0) setPx(p);
   });
 }
+window.addEventListener("pagehide", () => { clearTimeout(viewTimer); saveView(); });
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") { clearTimeout(viewTimer); saveView(); return; }
   if (document.visibilityState === "visible") { loadCandles(); if (!wsCandle.up) wsCandle.restart(); if (!wsMark.up) wsMark.restart(); }
 });
 function markTf(behavior) {
@@ -1471,7 +1535,7 @@ $("tfs").onclick = (ev) => {
   const old = candleArgs(); bar = b.dataset.bar;
   try { localStorage.setItem(TF_KEY, bar); } catch (e) {}
   markTf("smooth");
-  loadCandles().then(() => wsCandle.resub(old));
+  loadCandles({ live: true }).then(() => wsCandle.resub(old));
 };
 
 // linhas: média da posição (não arrasta), ordens abertas (limite/stop) e prévia do formulário
@@ -5040,6 +5104,13 @@ window.__painel = {
     return r ? { from: r.from, to: r.to } : null;
   },
   fmt(p) { return fmtTick(p); },
+  viewTime() {
+    if (!chart || !lastCandles.length) return null;
+    const r = chart.timeScale().getVisibleLogicalRange();
+    if (!r) return null;
+    const i = Math.max(0, Math.min(lastCandles.length - 1, Math.floor(r.to)));
+    return { time: lastCandles[i].time, live: r.to >= lastCandles.length - 1, span: r.to - r.from };
+  },
   axisWidth() { try { return chart ? chart.priceScale("right").width() : 0; } catch (e) { return 0; } },
   scalePlan() { return typeof scalePlan === "function" ? scalePlan() : null; },
   hedgeLadder() { return typeof hedgeScalePlan === "function" ? hedgeScalePlan() : null; },
